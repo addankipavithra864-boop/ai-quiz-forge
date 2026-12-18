@@ -11,10 +11,7 @@ from rag import DocumentChunk
 
 
 _ENV_FILE = Path(__file__).resolve().with_name(".env")
-for _setting_name in ("GEMINI_API_KEY", "GEMINI_MODEL", "GEMINI_BASE_URL"):
-    if not os.getenv(_setting_name, "").strip():
-        os.environ.pop(_setting_name, None)
-load_dotenv(dotenv_path=_ENV_FILE)
+load_dotenv(dotenv_path=_ENV_FILE, override=True)
 
 MAX_TOPIC_LENGTH = 120
 MAX_STUDY_NOTES_LENGTH = 10_000
@@ -75,7 +72,7 @@ Keep answers concise, respectful, and appropriate for college students. Distingu
 
 
 class AIConfigurationError(RuntimeError):
-    """Raised when required Gemini connection settings are missing."""
+    """Raised when required Groq connection settings are missing."""
 
 
 class AIResponseError(RuntimeError):
@@ -96,14 +93,13 @@ def _get_setting(name: str, example_value: str) -> str:
 
 
 def _create_client_and_model() -> tuple[OpenAI, str]:
-    api_key = _get_setting("GEMINI_API_KEY", "your_gemini_api_key_here")
-    model = _get_setting("GEMINI_MODEL", "your_gemini_model_name")
+    api_key = _get_setting("GROQ_API_KEY", "your_groq_api_key_here")
+    model = _get_setting("GROQ_MODEL", "your_groq_model_name")
     base_url = _get_setting(
-        "GEMINI_BASE_URL", "your_openai_compatible_base_url"
+        "GROQ_BASE_URL", "your_openai_compatible_base_url"
     )
-    normalized_base_url = base_url.rstrip("/")
-    if normalized_base_url == "https://generativelanguage.googleapis.com":
-        base_url = normalized_base_url + "/v1beta/openai/"
+    if base_url.rstrip("/") == "https://api.groq.com/openai":
+        base_url = "https://api.groq.com/openai/v1"
     return OpenAI(api_key=api_key, base_url=base_url, timeout=30.0), model
 
 
@@ -116,20 +112,26 @@ def _create_completion(
         )
     except APITimeoutError as error:
         raise AIServiceError(
-            "Gemini request timed out. Check the service and try again."
+            "Groq request timed out. Check the service and try again."
         ) from error
     except OpenAIError as error:
         provider_response = getattr(error, "response", None)
         response_text = getattr(provider_response, "text", provider_response)
         if not isinstance(response_text, str):
             response_text = str(provider_response or "")
-        if "Invalid Auth key" in str(error) or "Invalid Auth key" in response_text:
+        provider_error = str(error) + " " + response_text
+        status_code = getattr(error, "status_code", None)
+        if status_code in (401, 403) or "invalid api key" in provider_error.lower() or "invalid_api_key" in provider_error.lower():
             raise AIServiceError(
-                "Gemini rejected the API key. Check that GEMINI_API_KEY is a valid "
-                "Gemini API key and try again."
+                "Groq rejected the API key. Check that GROQ_API_KEY is valid "
+                "and try again."
+            ) from error
+        if status_code == 404:
+            raise AIServiceError(
+                "Groq model is unavailable. Check GROQ_MODEL and try again."
             ) from error
         raise AIServiceError(
-            "Gemini service request failed. Check configuration and try again."
+            "Groq service request failed. Check configuration and try again."
         ) from error
 
 
@@ -213,6 +215,42 @@ def _validate_quiz_tool_arguments(arguments: object) -> tuple[str | None, str | 
     return clean_topic or None, clean_notes or None
 
 
+def _canonical_source_refs(
+    source_refs: object, retrieved_refs: set[str]
+) -> list[str] | None:
+    if not isinstance(source_refs, list):
+        return None
+
+    canonical_by_normalized_ref = {
+        re.sub(r"\s+", " ", source_ref.strip()).casefold(): source_ref
+        for source_ref in retrieved_refs
+    }
+    basename_matches: dict[str, list[str]] = {}
+    for source_ref in retrieved_refs:
+        basename = source_ref.split(": ", 1)[0]
+        basename_matches.setdefault(basename.casefold(), []).append(source_ref)
+
+    canonical_refs: list[str] = []
+    for source_ref in source_refs:
+        if not isinstance(source_ref, str):
+            return None
+        cleaned = re.sub(r"\s+", " ", source_ref.strip().strip("[]`\"' "))
+        cleaned = cleaned.rstrip(".")
+        canonical = canonical_by_normalized_ref.get(cleaned.casefold())
+        if canonical is None:
+            matches = basename_matches.get(cleaned.casefold(), [])
+            for match in matches:
+                if match not in canonical_refs:
+                    canonical_refs.append(match)
+            if matches:
+                continue
+        if canonical is None:
+            return None
+        if canonical not in canonical_refs:
+            canonical_refs.append(canonical)
+    return canonical_refs
+
+
 def _generate_quiz(
     client: OpenAI,
     model: str,
@@ -233,7 +271,9 @@ def _generate_quiz(
             "object with a concise topic and a questions array. Each question must "
             "have question_text, options with A/B/C/D, correct_option, explanation, "
             "topic, and source_refs. Include correct answers for backend scoring; "
-            "they are internal and must not appear in the saved tool result."
+            "they are internal and must not appear in the saved tool result. "
+            "Use only source_ref values from retrieved_passages; a filename alone "
+            "is acceptable when it unambiguously identifies a retrieved source."
         ),
         "original_user_request": request,
         "topic": topic,
@@ -279,14 +319,16 @@ def _generate_quiz(
             raise AIResponseError(
                 "The AI returned invalid quiz data; no quiz was saved."
             )
-        source_refs = question.get("source_refs")
-        if not isinstance(source_refs, list) or any(
-            not isinstance(source_ref, str) or source_ref not in retrieved_refs
-            for source_ref in source_refs
+        canonical_refs = _canonical_source_refs(
+            question.get("source_refs"), retrieved_refs
+        )
+        if canonical_refs is None or (
+            retrieved_refs and not canonical_refs
         ):
             raise AIResponseError(
                 "The AI returned an unsupported source reference; no quiz was saved."
             )
+        question["source_refs"] = canonical_refs
 
     quiz_topic = topic or "DBMS"
     try:
@@ -367,7 +409,7 @@ def answer_question(
     retrieved_passages: list[DocumentChunk],
     study_notes: str | None = None,
 ) -> str:
-    """Send a question and its untrusted supporting context to Gemini."""
+    """Send a question and its untrusted supporting context to Groq."""
     if not isinstance(question, str) or not question.strip():
         raise ValueError("The question must be non-empty text.")
     if not isinstance(retrieved_passages, list) or any(
